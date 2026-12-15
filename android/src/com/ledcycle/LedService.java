@@ -143,7 +143,15 @@ public class LedService extends Service {
         if (!running) {
             running = true;
             RUNNING = true;
-            startForeground(NOTIF_ID, buildNotification(startScreen ? "Screen sync starting…" : "Starting…"));
+        if (Build.VERSION.SDK_INT >= 29) {
+    startForeground(
+        NOTIF_ID,
+        buildNotification(startScreen ? "Screen sync starting…" : "Starting…"),
+        android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+    );
+} else {
+    startForeground(NOTIF_ID, buildNotification("Starting…"));
+        }    
             acquireWake();
             if (adapter != null && adapter.isEnabled()) {
                 for (Strip s : strips) s.connect();
