@@ -96,8 +96,12 @@ public class LedService extends Service {
 
     // ---- screen sync (SignalRGB-style: screen -> lights) -------------------
     private static final String TAG = "ledcycle";
-    /** Pixels sampled per axis — keeps the per-frame cost tiny. */
-    private static final int SAMPLE_COLS = 96, SAMPLE_ROWS = 128;
+    /** Evenly spaced samples taken per axis (144 x 256 grid per frame). */
+    private static final int SAMPLE_COLS = 144, SAMPLE_ROWS = 256;
+    /** Capture buffer width in pixels; height follows the screen aspect ratio. */
+    private static final int CAPTURE_WIDTH = 480;
+    /** Initial exponential smoothing factor per strip (1 = no smoothing). */
+    private static final float SMOOTH_ALPHA = 0.45f;
 
     private MediaProjection projection;
     private android.hardware.display.VirtualDisplay virtualDisplay;
@@ -105,6 +109,10 @@ public class LedService extends Service {
     private volatile boolean screenSync;
     private volatile int[] screenColors;
     private long lastScreenFrame;
+    /** Per-strip smoothed RGB (n*3 floats); reset whenever screen sync starts. */
+    private volatile float smoothAlpha = SMOOTH_ALPHA;
+    private float[] smoothRgb;
+    private boolean smoothReady;
 
     public final class LocalBinder extends Binder {
         LedService getService() { return LedService.this; }
@@ -369,8 +377,8 @@ public class LedService extends Service {
         int screenW = res.getDisplayMetrics().widthPixels;
         int dpi = res.getDisplayMetrics().densityDpi;
         // Small capture buffer; aspect kept, size chosen for cheap averaging.
-        int w = 320, h = Math.max(1, Math.round(screenW <= 0 ? 1
-                : 320 * (float) res.getDisplayMetrics().heightPixels / screenW));
+        int w = CAPTURE_WIDTH, h = Math.max(1, Math.round(screenW <= 0 ? 1
+                : CAPTURE_WIDTH * (float) res.getDisplayMetrics().heightPixels / screenW));
 
         imageReader = ImageReader.newInstance(w, h,
                 android.graphics.PixelFormat.RGBA_8888, 2);
@@ -397,9 +405,16 @@ public class LedService extends Service {
                 w, h, dpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 imageReader.getSurface(), null, ui);
         screenColors = new int[Math.max(1, strips.size())];
+        resetSmoothing();
         screenSync = true;
         Log.i(TAG, "screen sync on (" + strips.size() + " lights, " + w + "x" + h + ")");
         nm.notify(NOTIF_ID, buildNotification("Screen sync to " + strips.size() + " light(s)"));
+    }
+
+    /** Forget smoothed colours so a new sync session starts from the first frame. */
+    private void resetSmoothing() {
+        smoothRgb = null;
+        smoothReady = false;
     }
 
     /** Stop mirroring; lights fall back to the hue cycle / layout colours. */
@@ -436,13 +451,14 @@ public class LedService extends Service {
         long[] sums = new long[n * 3];
         int[] counts = new int[n];
 
-        int stepX = Math.max(1, w / SAMPLE_COLS);
-        int stepY = Math.max(1, h / SAMPLE_ROWS);
-        for (int y = 0; y < h; y += stepY) {
+        // Exactly SAMPLE_COLS x SAMPLE_ROWS samples, evenly spaced (cell centres).
+        for (int j = 0; j < SAMPLE_ROWS; j++) {
+            int y = Math.min(h - 1, (int) (((2L * j + 1) * h) / (2L * SAMPLE_ROWS)));
             int row = y * rowStride;
-            for (int x = 0; x < w; x += stepX) {
+            for (int i = 0; i < SAMPLE_COLS; i++) {
+                int x = Math.min(w - 1, (int) (((2L * i + 1) * w) / (2L * SAMPLE_COLS)));
                 int idx = row + x * pxStride;
-                if (idx + 4 > buf.capacity()) break;
+                if (idx + 4 > buf.capacity()) continue;
                 int r = buf.get(idx) & 0xFF;
                 int g = buf.get(idx + 1) & 0xFF;
                 int b = buf.get(idx + 2) & 0xFF;
@@ -452,14 +468,25 @@ public class LedService extends Service {
                 counts[s]++;
             }
         }
+        // Per-strip exponential smoothing: s += alpha * (target - s), per channel.
+        if (smoothRgb == null || smoothRgb.length != n * 3) {
+            smoothRgb = new float[n * 3];
+            smoothReady = false;
+        }
+        float a = Math.max(0f, Math.min(1f, smoothAlpha));
         int[] out = new int[n];
         for (int i = 0; i < n; i++) {
-            int c = counts[i] == 0 ? Color.BLACK
-                    : 0xFF000000 | (((int) (sums[i * 3] / counts[i])) << 16)
-                    | (((int) (sums[i * 3 + 1] / counts[i])) << 8)
-                    | ((int) (sums[i * 3 + 2] / counts[i]));
-            out[i] = c;
+            for (int k = 0; k < 3; k++) {
+                float target = counts[i] == 0 ? 0f : (float) sums[i * 3 + k] / counts[i];
+                int ix = i * 3 + k;
+                smoothRgb[ix] = smoothReady ? smoothRgb[ix] + a * (target - smoothRgb[ix]) : target;
+            }
+            out[i] = 0xFF000000
+                    | (Math.round(smoothRgb[i * 3]) << 16)
+                    | (Math.round(smoothRgb[i * 3 + 1]) << 8)
+                    | Math.round(smoothRgb[i * 3 + 2]);
         }
+        smoothReady = true;
         screenColors = out;
         Log.d(TAG, "screen color 0x" + String.format("%06X", out[0] & 0xFFFFFF)
                 + (n > 1 ? " …" : ""));
